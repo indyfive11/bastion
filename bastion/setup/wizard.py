@@ -211,8 +211,19 @@ def derive_dhcp_pool(lan_cidr: str | None) -> tuple[str, str] | tuple[None, None
     return str(hosts[len(hosts) // 2]), str(hosts[-1])
 
 
+def ssh_port_default(detection: detectmod.Detection, prior: dict | None) -> str:
+    """The SSH port to propose on a re-run: the configured one, unless sshd is no longer on it.
+    Keeping a stale port would open the wrong hole, so detection wins only when it positively
+    lists sshd's ports and the configured one is not among them."""
+    cur = str(((prior or {}).get("ports") or {}).get("ssh") or "").strip()
+    if cur.isdigit() and (not detection.ssh_ports or int(cur) in detection.ssh_ports):
+        return cur
+    return str(detection.ssh_port)
+
+
 def build_machine_conf(detection: detectmod.Detection, profile: str,
-                       answers: dict | None, base: dict) -> dict[str, dict[str, str]]:
+                       answers: dict | None, base: dict,
+                       prior: dict | None = None) -> dict[str, dict[str, str]]:
     """Pure: assemble a complete machine.conf dict.
 
     Precedence (low -> high): `base` skeleton (the shipped example, guarantees all keys exist)
@@ -238,7 +249,12 @@ def build_machine_conf(detection: detectmod.Detection, profile: str,
     # P3: ownership mode — explicit answer wins, else the synthesised proposal (cooperative when a
     # self-managing firewall like libvirt/docker/k8s/tailscale is present), else the skeleton
     # default (exclusive).
-    put("machine", "firewall_scope", answers.get("firewall_scope") or detection.proposed_scope)
+    # A re-run keeps the operator's scope, except that newly found self-managing firewalls still
+    # move an `exclusive` box to `cooperative` (the direction that destroys nothing).
+    scope = ((prior or {}).get("machine") or {}).get("firewall_scope")
+    if not scope or (scope == "exclusive" and detection.proposed_scope == "cooperative"):
+        scope = detection.proposed_scope
+    put("machine", "firewall_scope", answers.get("firewall_scope") or scope)
     put("machine", "schema_version", str(state.CONF_SCHEMA_VERSION))
 
     put("interfaces", "lan", answers.get("lan_iface") or detection.lan_iface)
@@ -256,6 +272,10 @@ def build_machine_conf(detection: detectmod.Detection, profile: str,
         # Keep the DHCP pool inside the LAN: explicit answers win, else derive from lan_cidr,
         # else leave the skeleton default (only reached when lan_cidr is unparseable).
         d_start, d_end = derive_dhcp_pool(eff_lan_cidr)
+        old_net = (prior or {}).get("network") or {}
+        if old_net.get("lan_cidr") == eff_lan_cidr:      # same subnet => keep the operator's pool
+            d_start = old_net.get("dhcp_range_start") or d_start
+            d_end = old_net.get("dhcp_range_end") or d_end
         put("network", "dhcp_range_start", answers.get("dhcp_range_start") or d_start)
         put("network", "dhcp_range_end", answers.get("dhcp_range_end") or d_end)
     if "trusted_hosts" in answers:
@@ -269,11 +289,13 @@ def build_machine_conf(detection: detectmod.Detection, profile: str,
 
     # P3: [zones] — the synthesised/confirmed source->action policy. Explicit answers win; else the
     # proposal detected from the box's existing intent (e.g. a disabled ufw's saved rules).
-    zones = answers.get("zones") if "zones" in answers else detection.proposed_zones
+    # With an existing conf its [zones] (already in `base`) are authoritative — including "none".
+    zones = answers.get("zones") if "zones" in answers else (
+        None if prior else detection.proposed_zones)
     if zones:
         conf["zones"] = {name: str(spec) for name, spec in zones.items()}
 
-    put("ports", "ssh", answers.get("ssh_port") or detection.ssh_port)
+    put("ports", "ssh", answers.get("ssh_port") or ssh_port_default(detection, prior))
 
     if "ai_depth" in answers:
         put("ai", "depth", answers["ai_depth"])
@@ -308,6 +330,11 @@ def build_machine_conf(detection: detectmod.Detection, profile: str,
             ("monitoring", "relay_dst"), ("monitoring", "relay_endpoint"),
             ("monitoring", "dnsblock_sources"),
         ):
+            # A conf that was already an endpoint holds only operator-set values here (the
+            # wizard blanks them on the way in), so a re-run keeps them.
+            if ((prior or {}).get("machine") or {}).get("mode") == "endpoint" \
+                    and str((prior.get(sec) or {}).get(key) or "").strip():
+                continue
             conf.setdefault(sec, {})[key] = ""
     return conf
 
@@ -341,6 +368,8 @@ class Wizard:
         # D5: soft-recovery. Distrust the existing machine.conf (don't overlay it as the base) and
         # surface where detection disagrees with it — the "changed SSH port, locked myself out" fix.
         self.bootstrap = bootstrap
+        self._prior: dict | None = None
+        self._aborted = False
         self.inp = inp
         self.out = out
         self.secret_inp = secret_inp   # hidden input for secrets (getpass); injectable for tests
@@ -444,6 +473,9 @@ class Wizard:
                                                           mode_default)
         self._conflict_warn(d, mode)
 
+        # A re-run proposes what is already configured. --bootstrap distrusts it on purpose.
+        self._prior = None if self.bootstrap else self._load_existing_conf()
+
         # 3. PROFILE
         out("\n[3/8] Profile")
         profile = self.overrides.get("profile") or self._select_profile(mode)
@@ -461,6 +493,11 @@ class Wizard:
         if self.overrides:
             answers.update(self.overrides)
             out("  applied --set: " + ", ".join(f"{k}={v}" for k, v in self.overrides.items()))
+
+        # Same profile as before => keep the operator's own layer list.
+        old_m = (self._prior or {}).get("machine") or {}
+        if old_m.get("profile") == profile and old_m.get("layers"):
+            answers.setdefault("layers", old_m["layers"])
 
         # F3: --no-ai must actually EXCLUDE the L3 AI layer (not just skip its key prompt). Strip l3
         # from the resolved layer set — whether it came from a profile or a custom selection — so a
@@ -494,7 +531,7 @@ class Wizard:
             base = self._merge_conf(base, existing)
             self.out("  found an existing machine.conf — preserving settings you didn't change "
                      "(your answers + detection still take precedence).")
-        config = build_machine_conf(d, profile, answers, base)
+        config = build_machine_conf(d, profile, answers, base, prior=self._prior)
 
         # F6: a PUBLIC lan_cidr (a VPS whose "local /24" is shared datacenter space) is not
         # auto-trusted for SSH (the rule is dropped at render) — warn loudly so the operator pins an
@@ -521,6 +558,9 @@ class Wizard:
         else:
             written, gen_notes = self._generate_apply(config, mode)
         notes += gen_notes
+        if self._aborted:      # never install/enable on top of a config that was not generated
+            return WizardResult(config=config, mode=mode, profile=profile, dry_run=self.dry_run,
+                                notes=notes)
 
         # 7. INSTALL — on a live root install: batch-install all active-layer packages up front,
         #    then run each layer's install() (loads nft, enables units). Dry-run / --root staging
@@ -565,7 +605,9 @@ class Wizard:
 
     def _select_profile(self, mode: str) -> str:
         opts = list(EDGE_PROFILES if mode == "edge" else ENDPOINT_PROFILES) + ["custom"]
-        default = self.profile_arg or DEFAULT_PROFILE[mode]
+        old = ((self._prior or {}).get("machine") or {}).get("profile")
+        keep = old if old and profile_mode(old) == mode else None
+        default = self.profile_arg or keep or DEFAULT_PROFILE[mode]
         if self.profile_arg and profile_mode(self.profile_arg) not in (mode, None):
             self.out(f"  WARNING: --profile {self.profile_arg} is a "
                      f"{profile_mode(self.profile_arg)} profile but mode is {mode}; ignoring.")
@@ -673,6 +715,17 @@ class Wizard:
         a: dict = {}
         known_ifaces = {i.name for i in d.physical_ifaces()}
 
+        prior = self._prior or {}
+
+        def old(section: str, key: str) -> str:
+            return str((prior.get(section) or {}).get(key) or "").strip()
+
+        def old_iface(key: str, detected: str | None) -> str:
+            cur = old("interfaces", key)
+            if cur and (not known_ifaces or cur in known_ifaces):
+                return cur
+            return detected or ""
+
         def iface_answer(prompt: str, default: str) -> str:
             name = self._ask_validated(prompt, default, _v_iface, "a NIC name like eth0/wlan0")
             if name and known_ifaces and name not in known_ifaces and not self.assume_defaults:
@@ -681,27 +734,34 @@ class Wizard:
                          "comes up later.")
             return name
 
+        ssh_default = ssh_port_default(d, self._prior)
+        if old("ports", "ssh") and old("ports", "ssh") != ssh_default:
+            self.out(f"  WARNING: machine.conf has ssh port {old('ports', 'ssh')} but sshd is not "
+                     f"set up on it — proposing {ssh_default}.")
         a["ssh_port"] = self._ask_validated("SSH port (the port sshd already listens on)",
-                                             str(d.ssh_port), _v_port, "a port in 1–65535")
-        a["trusted_hosts"] = self._ask_validated(
+                                             ssh_default, _v_port, "a port in 1–65535")
+        hosts = self._ask_validated(
             "IPs allowed FULL inbound access (e.g. a desktop you admin this box from) — "
-            "comma-separated, blank = none (typical)", "", _v_hosts, "comma-separated IPs/CIDRs")
+            "comma-separated, blank = keep the value shown, 'none' = clear",
+            old("network", "trusted_hosts"),
+            lambda v: v == "none" or _v_hosts(v), "comma-separated IPs/CIDRs")
+        a["trusted_hosts"] = "" if hosts == "none" else hosts
         a.update(self._scope_zones_answers(d))
         if mode == "edge":
             a["lan_iface"] = iface_answer("LAN interface (NIC facing your local network, e.g. eth0)",
-                                          d.lan_iface or "")
+                                          old_iface("lan", d.lan_iface))
             a["wan_iface"] = iface_answer("WAN interface (NIC facing the internet/modem, e.g. eth1)",
-                                          d.wan_iface or "")
+                                          old_iface("wan", d.wan_iface))
             a["lan_cidr"] = self._ask_validated("LAN subnet in CIDR (e.g. 192.168.1.0/24)",
-                                                d.lan_cidr or "", _v_cidr, "a CIDR like 192.168.1.0/24")
+                                                old("network", "lan_cidr") or d.lan_cidr or "", _v_cidr, "a CIDR like 192.168.1.0/24")
             a["lan_ip"] = self._ask_validated("This box's LAN IP (e.g. 192.168.1.1)",
-                                              d.lan_ip or "", _v_ip, "an IP like 192.168.1.1")
+                                              old("network", "lan_ip") or d.lan_ip or "", _v_ip, "an IP like 192.168.1.1")
             a["gateway"] = self._ask_validated(
                 "Upstream gateway IP — your modem/router (e.g. 192.168.1.1)",
-                d.gateway or "", _v_ip, "an IP like 192.168.1.1")
+                old("network", "gateway") or d.gateway or "", _v_ip, "an IP like 192.168.1.1")
         else:
             a["lan_iface"] = iface_answer(
-                "Network interface this box uses (e.g. eth0 / wlan0)", d.lan_iface or "")
+                "Network interface this box uses (e.g. eth0 / wlan0)", old_iface("lan", d.lan_iface))
             if not self.assume_defaults:
                 self.out("  endpoint mode — DNS/DHCP, WireGuard-server, relay and gateway "
                          "settings don't apply here and are skipped.")
@@ -713,6 +773,8 @@ class Wizard:
         zones), and let the operator accept or decline. Declining falls back to the conservative
         exclusive scope with no synthesised zones. Nothing detected => silently keep the defaults."""
         a: dict = {}
+        if self._prior:
+            return a   # scope + zones are already decided; build_machine_conf keeps them
         if d.proposed_scope != "cooperative" and not d.proposed_zones:
             return a
         if d.proposed_scope == "cooperative":
@@ -938,7 +1000,15 @@ class Wizard:
             self.out("  ABORT — unresolved placeholders (machine.conf incomplete):")
             for name, miss in sorted(problems.items()):
                 self.out(f"    {name}: {', '.join(miss)}")
+            self._aborted = True
             return [], [f"generate aborted: {len(problems)} template(s) unresolved; nothing written."]
+
+        # M-D: refuse before writing anything, so a refused run leaves the box as it was.
+        refusal = cli._ssh_lockout_refusal(config) if self.sys.is_live else None
+        if refusal:
+            self.out(f"  ABORT — {refusal}")
+            self._aborted = True
+            return [], ["setup aborted: the ruleset would cut off SSH; nothing written or installed."]
 
         # Persist machine.conf (root-prefixed so --root staging stays contained).
         conf_path = self.sys.path("/etc/bastion/machine.conf")

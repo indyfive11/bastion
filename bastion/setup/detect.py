@@ -116,6 +116,7 @@ class Detection:
     co_resident_firewalls: list[str] = field(default_factory=list)   # present managers (ufw/libvirt/…)
     nft_foreign_tables: list[tuple[str, str]] = field(default_factory=list)  # (family, name) not ours
     listeners: list[tuple[str, int]] = field(default_factory=list)   # (proto, port) non-loopback
+    ssh_ports: list[int] = field(default_factory=list)   # every port sshd is set up on; [] = unknown
     proposed_scope: str = "exclusive"                # exclusive | cooperative
     proposed_zones: dict[str, str] = field(default_factory=dict)     # name -> "source -> action"
     ssh_port_warning: str | None = None              # set when the detected SSH port is uncertain (H1)
@@ -569,6 +570,8 @@ def detect(sys: System) -> Detection:
     # H1: correct the SSH port against the live listener. Socket-activated sshd hides its port from
     # `sshd -T`; an active ssh.socket is authoritative. `listeners` (process-blind) only warns.
     socket_ports, socket_active = _ssh_socket_ports(sys)
+    ssh_ports = (sorted(socket_ports) if socket_active and socket_ports
+                 else sorted({int(m) for m in re.findall(r"(?mi)^port\s+(\d+)\s*$", sshd_t)}))
     ssh_port, ssh_port_warning = reconcile_ssh_port(ssh_port, socket_ports, listeners, socket_active)
     co_resident = [sid for sid in ("ufw", "firewalld", *_SELF_MANAGING)
                    if services.get(sid) and services[sid].present]
@@ -582,7 +585,7 @@ def detect(sys: System) -> Detection:
         lan_ip=lan_ip, lan_cidr=lan_cidr,
         co_resident_firewalls=co_resident, nft_foreign_tables=foreign, listeners=listeners,
         proposed_scope=proposed_scope, proposed_zones=proposed_zones,
-        ssh_port_warning=ssh_port_warning,
+        ssh_port_warning=ssh_port_warning, ssh_ports=ssh_ports,
     )
 
 

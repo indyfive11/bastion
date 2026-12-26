@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **Re-running `setup` no longer resets configured values.** Prompts now propose what is already in
+  `machine.conf`: SSH port (unless sshd is no longer set up on it), `trusted_hosts` (blank keeps it,
+  `none` clears it), LAN/WAN interfaces and addresses, DHCP range, profile and layer list,
+  firewall scope, zones, and an endpoint's WireGuard-server settings. `--bootstrap` still
+  re-detects from scratch.
+- **A failed generate no longer goes on to install.** `setup` stops before the install step.
+
+### Added
+- **Refusal to lock out a public-facing endpoint.** `generate` (and so `setup`, `zones`,
+  `config set`) refuses a ruleset that accepts SSH from nowhere while sshd is listening on a box
+  whose local subnet is public. Set `BASTION_ALLOW_NO_SSH=1` to apply it anyway.
+
 ## [1.5.29] - 2026-09-03
 
 ### Added

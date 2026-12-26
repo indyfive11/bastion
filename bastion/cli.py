@@ -133,6 +133,29 @@ def _should_daemon_reload(out_base: Path, units_written: bool, euid: int) -> boo
     return units_written and out_base == Path("/") and euid == 0
 
 
+def _ssh_listening(port: str) -> bool:
+    """Is something listening on this TCP port off-loopback? Unknown counts as yes (refuse)."""
+    from .setup import detect
+    proc = System().run("ss", "-tulnH")
+    if proc.returncode != 0:
+        return True
+    return any(p == "tcp" and str(n) == port for p, n in detect.parse_listeners(proc.stdout))
+
+
+def _ssh_lockout_refusal(config: dict) -> str | None:
+    """M-D: the reason to refuse a ruleset that would cut off a running SSH server, else None."""
+    if not state.endpoint_ssh_closed(config) or os.environ.get("BASTION_ALLOW_NO_SSH") == "1":
+        return None
+    port = str((config.get("ports") or {}).get("ssh") or "22").strip()
+    if not _ssh_listening(port):
+        return None
+    return (f"refusing: this endpoint is on a public subnet, sshd is listening on tcp/{port}, and "
+            "the ruleset would accept SSH from nowhere — applying it locks you out.\n"
+            "  allow your admin address first (`--set trusted_hosts=<ip>` with setup, or "
+            "`bastion zones add admin <ip> " + port + "`),\n"
+            "  or set BASTION_ALLOW_NO_SSH=1 if you really want no SSH access.")
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     templates_dir = find_templates_dir(args.templates)
     conf_path = state.find_conf(args.conf)
@@ -149,6 +172,11 @@ def cmd_generate(args: argparse.Namespace) -> int:
         print(f"generate: invalid values in {conf_path}:", file=sys.stderr)
         for e in errs:
             print(f"  {e}", file=sys.stderr)
+        return 1
+
+    refusal = None if args.out else _ssh_lockout_refusal(config)   # staged --out loads nothing
+    if refusal:
+        print(f"generate: {refusal}", file=sys.stderr)
         return 1
 
     # Validate machine.env renders (always should; surfaces a malformed conf early).
@@ -509,6 +537,11 @@ def _apply_section_edit(args: argparse.Namespace, old_config: dict, config: dict
         return 1
     for w in warns:
         print(f"  WARNING: {w}")
+    # M-D, before anything is written (generate would refuse too, but only after machine.conf).
+    refusal = None if getattr(args, "root", None) else _ssh_lockout_refusal(config)
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 1
 
     dry_run = getattr(args, "dry_run", False)
     assume_yes = getattr(args, "yes", False)

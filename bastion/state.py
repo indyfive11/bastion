@@ -196,6 +196,35 @@ ENV_MAP: tuple[tuple[str, str, str], ...] = (
 _IFACE_RE = re.compile(r"[A-Za-z0-9._@:-]+")
 
 
+def endpoint_ssh_closed(config: dict) -> bool:
+    """M-D: True for an endpoint on a PUBLIC subnet whose ruleset would accept SSH from nowhere:
+    no LAN-SSH rule (public lan_cidr), no trusted_hosts, no service port and no zone granting it."""
+    def sec(name):
+        return config.get(name) or {}
+    if str(sec("machine").get("mode") or "").strip() != "endpoint":
+        return False
+    cidr = str(sec("network").get("lan_cidr") or "").strip()
+    try:
+        if ipaddress.ip_network(cidr, strict=False).is_private:
+            return False
+    except ValueError:
+        return False
+    ssh = str(sec("ports").get("ssh") or "").strip()
+    if str(sec("network").get("trusted_hosts") or "").strip(" ,"):
+        return False
+
+    def grants(action: str) -> bool:
+        if action.strip() == "all":
+            return True
+        return any(t.partition("/")[0] == ssh and t.partition("/")[2].lower() in ("", "tcp")
+                   for t in action.replace(",", " ").split())
+
+    ports = str(sec("network").get("service_ports") or "")
+    if ports.strip() and ports.strip() != "all" and grants(ports):
+        return False
+    return not any(grants(str(spec).partition("->")[2]) for spec in sec("zones").values())
+
+
 def validate_conf(config: dict[str, dict[str, str]]) -> tuple[list[str], list[str]]:
     """Type-check the machine.conf values that get spliced into the nft ruleset / machine.env (A1).
 

@@ -23,6 +23,14 @@ ADDR = ("2: enp3s0    inet 192.168.1.10/24 scope global enp3s0\n"
 ROUTE = "default via 192.168.1.1 dev enp3s0 proto dhcp\n"
 
 
+@pytest.fixture(autouse=True)
+def _ignore_host_conf(monkeypatch):
+    """Never let the machine.conf of the box running the tests leak into a wizard run."""
+    real = wizard.Wizard._load_existing_conf
+    monkeypatch.setattr(wizard.Wizard, "_load_existing_conf",
+                        lambda self: None if self.sys.root == Path("/") else real(self))
+
+
 class FakeSystem(System):
     def __init__(self, cmds, files, have, *, live=False):
         super().__init__()
